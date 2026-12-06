@@ -10,6 +10,8 @@ description = "WinDbg package install, update, and launch support for windbg-too
 [dependencies]
 anyhow.workspace = true
 reqwest.workspace = true
+# Enable PQ preference for the rustls instance shared with reqwest.
+rustls.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 zip.workspace = true

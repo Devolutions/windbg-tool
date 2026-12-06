@@ -11,5 +11,7 @@ description = "Symbol acquisition and nearest-symbol helpers for windbg-tool"
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+# Enable PQ preference for the rustls instance shared with reqwest and symsrv.
+rustls.workspace = true
 symsrv = "0.5.6"
 tokio.workspace = true
