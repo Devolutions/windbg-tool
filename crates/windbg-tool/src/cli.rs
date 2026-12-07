@@ -1,6 +1,9 @@
 use anyhow::{ensure, Context};
 use clap::{Arg, Args, Command, CommandFactory, Parser, Subcommand, ValueEnum};
-use rmcp::{transport::stdio, ServiceExt};
+use rmcp::{
+    transport::{stdio, IntoTransport},
+    ServiceExt,
+};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -22,6 +25,7 @@ use windbg_ttd::tools::{self, ToolCall};
 
 mod daemon_mode;
 mod dispatch;
+mod mcp_transport;
 mod output;
 mod platform;
 mod remote;
@@ -2680,8 +2684,11 @@ async fn run_mcp_stdio(pipe: String) -> anyhow::Result<()> {
         TtdMcpServer::daemon(DaemonClient::new(pipe))
     };
 
+    let transport = mcp_transport::with_discovery_fallback(stdio().into_transport())
+        .await
+        .context("stdio MCP discovery negotiation failed")?;
     let service = server
-        .serve(stdio())
+        .serve(transport)
         .await
         .context("stdio MCP transport failed")?;
     service

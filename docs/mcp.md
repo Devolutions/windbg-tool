@@ -33,6 +33,15 @@ target\debug\windbg-tool.exe mcp
 target\debug\windbg-tool.exe --pipe \\.\pipe\windbg-tool-dev mcp
 ```
 
+## Startup negotiation
+
+The server uses the `initialize` / `notifications/initialized` MCP handshake.
+Clients that first send a `server/discover` probe receive JSON-RPC error `-32601`
+(`Method not found`), and the connection stays open for `initialize`. This lets
+dual-era clients [fall back to the legacy handshake](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio#backward-compatibility)
+instead of timing out during startup. The server does not advertise support for
+the newer stateless protocol.
+
 ## Core concepts
 
 - Prefer composite entrypoints over long primitive chains: `discover`, `ttd_open`, `debug_snapshot`, `triage_run`

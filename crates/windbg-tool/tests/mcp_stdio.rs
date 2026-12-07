@@ -3,10 +3,12 @@ use anyhow::{bail, ensure, Context};
 mod common;
 use common::{path_string, ping_binary_paths, ping_trace_path};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn initialize_ping_and_tools_list_roundtrip_over_stdio() -> anyhow::Result<()> {
@@ -118,6 +120,60 @@ fn explicit_mcp_subcommand_starts_stdio_server() -> anyhow::Result<()> {
 }
 
 #[test]
+fn discovery_probes_fall_back_to_initialize_over_stdio() -> anyhow::Result<()> {
+    for subcommand in [None, Some("mcp")] {
+        let mut client = McpClient::start_with_args(subcommand)?;
+        client.response_timeout = Some(Duration::from_secs(15));
+
+        let discovery = client.request(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "server/discover",
+            "params": {}
+        }))?;
+        assert_error_code(&discovery, json!(0), -32601)?;
+
+        let repeated_discovery = client.request(json!({
+            "jsonrpc": "2.0",
+            "id": "discovery-retry",
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))?;
+        assert_error_code(&repeated_discovery, json!("discovery-retry"), -32601)?;
+
+        let initialize = client.initialize()?;
+        assert_eq!(initialize["result"]["serverInfo"]["name"], "windbg-ttd");
+
+        let tools = client.request(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))?;
+        assert_success_id(&tools, 2)?;
+        ensure!(
+            tools["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "daemon_health")),
+            "tools should be available after discovery fallback: {tools}"
+        );
+
+        let health = client.call_tool_json(3, "daemon_health", json!({}))?;
+        ensure!(
+            health["ok"].as_bool() == Some(true) || health["pid"].is_number(),
+            "daemon_health should work after discovery fallback: {health}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn protocol_errors_use_json_rpc_error_codes() -> anyhow::Result<()> {
     let mut client = McpClient::start()?;
     client.initialize()?;
@@ -129,6 +185,13 @@ fn protocol_errors_use_json_rpc_error_codes() -> anyhow::Result<()> {
         "params": {}
     }))?;
     assert_error_code(&method_not_found, json!(11), -32601)?;
+
+    let discovery = client.request(json!({
+        "jsonrpc": "2.0",
+        "id": "discovery-after-initialize",
+        "method": "server/discover"
+    }))?;
+    assert_error_code(&discovery, json!("discovery-after-initialize"), -32601)?;
 
     Ok(())
 }
@@ -805,7 +868,9 @@ fn ping_trace_replay_scenario_over_mcp_stdio() -> anyhow::Result<()> {
 struct McpClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: Receiver<io::Result<String>>,
+    stdout_thread: Option<JoinHandle<()>>,
+    response_timeout: Option<Duration>,
     pipe: String,
     shutdown_daemon: bool,
 }
@@ -837,12 +902,23 @@ impl McpClient {
 
         let mut child = command.spawn().context("spawning windbg-tool")?;
         let stdin = child.stdin.take().context("child stdin was not piped")?;
-        let stdout = child.stdout.take().context("child stdout was not piped")?;
+        let child_stdout = child.stdout.take().context("child stdout was not piped")?;
+        let (sender, stdout) = mpsc::channel();
+        let stdout_thread = thread::spawn(move || {
+            for line in BufReader::new(child_stdout).lines() {
+                let failed = line.is_err();
+                if sender.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        });
 
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout,
+            stdout_thread: Some(stdout_thread),
+            response_timeout: None,
             pipe,
             shutdown_daemon: true,
         })
@@ -903,9 +979,16 @@ impl McpClient {
         writeln!(self.stdin, "{line}")?;
         self.stdin.flush()?;
 
-        let mut response = String::new();
-        let bytes = self.stdout.read_line(&mut response)?;
-        ensure!(bytes > 0, "server closed stdout before writing a response");
+        let response = match self.response_timeout {
+            Some(timeout) => self
+                .stdout
+                .recv_timeout(timeout)
+                .context("waiting for MCP response")?,
+            None => self
+                .stdout
+                .recv()
+                .context("server closed stdout before writing a response")?,
+        }?;
         serde_json::from_str(response.trim_end()).context("parsing MCP response")
     }
 }
@@ -914,6 +997,7 @@ impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The daemon can inherit stdout on Windows; stop it before joining the reader.
         if self.shutdown_daemon {
             let _ = Command::new(server_binary())
                 .arg("--pipe")
@@ -924,6 +1008,9 @@ impl Drop for McpClient {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+        }
+        if let Some(stdout_thread) = self.stdout_thread.take() {
+            let _ = stdout_thread.join();
         }
     }
 }
