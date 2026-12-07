@@ -1,10 +1,10 @@
 use anyhow::{bail, ensure, Context};
 use reqwest::blocking::Client;
 use reqwest::header::LOCATION;
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde::Serialize;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,8 +16,11 @@ const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
 const OPTIONAL_HEADER_PE32: u16 = 0x10b;
 const OPTIONAL_HEADER_PE32_PLUS: u16 = 0x20b;
 const MAX_IMAGE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
-const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
-const IMAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// MSF 7.0 PDBs with 4 KiB pages cannot exceed 4 GiB.
+const MAX_PDB_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Applies to each request and to each body read, not to the whole download.
+const SYMBOL_SERVER_TIMEOUT: Duration = Duration::from_secs(60);
+const SYMBOL_SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -285,36 +288,48 @@ pub fn prefetch_pdb(
 }
 
 fn download_pdb(identity: &CodeViewIdentity, cache_dir: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(cache_dir)
-        .with_context(|| format!("creating native symbol cache {}", cache_dir.display()))?;
-    let cache_dir = cache_dir.to_path_buf();
     let identity = identity.clone();
-    run_async(async move {
-        let symbol_path = format!("srv*{}*{}", cache_dir.display(), MICROSOFT_SYMBOL_SERVER);
-        let mut downloader =
-            symsrv::SymsrvDownloader::new(symsrv::parse_nt_symbol_path(&symbol_path));
-        downloader.set_default_downstream_store(Some(cache_dir.clone()));
-        downloader
-            .get_file(&identity.pdb_name, &identity.pdb_store_key)
-            .await
-            .with_context(|| {
-                format!(
-                    "downloading {} from {}",
-                    identity.pdb_store_path, MICROSOFT_SYMBOL_SERVER
-                )
-            })
+    let cache_dir = cache_dir.to_path_buf();
+    run_download_thread(PDB_FILE, move || {
+        download_pdb_blocking(&identity, &cache_dir).with_context(|| {
+            format!(
+                "downloading {} from {}",
+                identity.pdb_store_path, MICROSOFT_SYMBOL_SERVER
+            )
+        })
     })
+}
+
+fn download_pdb_blocking(identity: &CodeViewIdentity, cache_dir: &Path) -> anyhow::Result<PathBuf> {
+    let target = cache_dir.join(&identity.pdb_store_path);
+    let parent = target.parent().context("PDB cache path has no parent")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating native symbol cache {}", parent.display()))?;
+    let client = symbol_server_client()?;
+
+    let url = symbol_store_url(&identity.pdb_store_path)?;
+    if let Some(response) = get_microsoft_response(&client, url, PDB_FILE)? {
+        stream_to_staged_file(response, parent, &identity.pdb_name, PDB_FILE)?.persist(&target)?;
+        return Ok(target);
+    }
+
+    let compressed_path = compressed_store_path(&identity.pdb_store_path)
+        .context("Microsoft Symbol Server returned HTTP 404 Not Found for PDB")?;
+    let url = symbol_store_url(&compressed_path)?;
+    let response = get_microsoft_response(&client, url, PDB_FILE)?.context(
+        "Microsoft Symbol Server returned HTTP 404 Not Found for both the PDB and its CAB-compressed form",
+    )?;
+    let cabinet = stream_to_staged_file(response, parent, &identity.pdb_name, PDB_FILE)?;
+    extract_cab(cabinet.path(), parent, &identity.pdb_name, PDB_FILE)?.persist(&target)?;
+    Ok(target)
 }
 
 fn download_image(identity: &PeImageIdentity, cache_dir: &Path) -> anyhow::Result<()> {
     let identity = identity.clone();
     let cache_dir = cache_dir.to_path_buf();
-    std::thread::Builder::new()
-        .name("windbg-symbol-image-download".to_string())
-        .spawn(move || download_image_blocking(&identity, &cache_dir))
-        .context("starting native PE image download thread")?
-        .join()
-        .map_err(|_| anyhow::anyhow!("native PE image download thread panicked"))?
+    run_download_thread(IMAGE_FILE, move || {
+        download_image_blocking(&identity, &cache_dir)
+    })
 }
 
 fn download_image_blocking(identity: &PeImageIdentity, cache_dir: &Path) -> anyhow::Result<()> {
@@ -322,107 +337,236 @@ fn download_image_blocking(identity: &PeImageIdentity, cache_dir: &Path) -> anyh
     let parent = target.parent().context("image cache path has no parent")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("creating native image cache {}", parent.display()))?;
-    let mut response = get_microsoft_response(image_download_url(identity)?)?;
-    if let Some(content_length) = response.content_length() {
-        ensure!(
-            content_length <= MAX_IMAGE_DOWNLOAD_BYTES,
-            "native PE image download exceeds the {} MiB limit",
-            MAX_IMAGE_DOWNLOAD_BYTES / (1024 * 1024)
-        );
+    let client = symbol_server_client()?;
+    let response = get_microsoft_response(&client, image_download_url(identity)?, IMAGE_FILE)?
+        .context("Microsoft Symbol Server returned HTTP 404 Not Found for native PE image")?;
+    stream_to_staged_file(response, parent, &identity.image_name, IMAGE_FILE)?.persist(&target)
+}
+
+/// Runs a blocking download on its own thread, because reqwest's blocking
+/// client panics when it is used from inside a Tokio runtime.
+fn run_download_thread<T: Send + 'static>(
+    kind: StoreFileKind,
+    download: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    std::thread::Builder::new()
+        .name(kind.thread_name.to_string())
+        .spawn(download)
+        .with_context(|| format!("starting {} download thread", kind.label))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("{} download thread panicked", kind.label))?
+}
+
+/// Download policy for one kind of file fetched from the symbol store.
+#[derive(Debug, Clone, Copy)]
+struct StoreFileKind {
+    label: &'static str,
+    thread_name: &'static str,
+    max_bytes: u64,
+}
+
+const IMAGE_FILE: StoreFileKind = StoreFileKind {
+    label: "native PE image",
+    thread_name: "windbg-symbol-image-download",
+    max_bytes: MAX_IMAGE_DOWNLOAD_BYTES,
+};
+
+const PDB_FILE: StoreFileKind = StoreFileKind {
+    label: "PDB",
+    thread_name: "windbg-symbol-pdb-download",
+    max_bytes: MAX_PDB_DOWNLOAD_BYTES,
+};
+
+/// A download staged next to its cache target; removed on drop unless persisted.
+#[derive(Debug)]
+struct StagedFile {
+    path: PathBuf,
+}
+
+impl StagedFile {
+    fn create(parent: &Path, file_name: &str) -> anyhow::Result<(Self, File)> {
+        static DOWNLOAD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let path = parent.join(format!(
+            ".{file_name}.{}.{}.download",
+            std::process::id(),
+            DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("creating temporary cache file {}", path.display()))?;
+        Ok((Self { path }, file))
     }
 
-    static DOWNLOAD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temporary = parent.join(format!(
-        ".{}.{}.{}.download",
-        identity.image_name,
-        std::process::id(),
-        DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .with_context(|| {
-            format!(
-                "creating temporary image cache file {}",
-                temporary.display()
-            )
-        })?;
-    let download = (|| -> anyhow::Result<()> {
-        let mut copied = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let read = response
-                .read(&mut buffer)
-                .context("reading native PE image response")?;
-            if read == 0 {
-                break;
-            }
-            copied += read as u64;
-            ensure!(
-                copied <= MAX_IMAGE_DOWNLOAD_BYTES,
-                "native PE image download exceeds the {} MiB limit",
-                MAX_IMAGE_DOWNLOAD_BYTES / (1024 * 1024)
-            );
-            output
-                .write_all(&buffer[..read])
-                .context("writing temporary native PE image")?;
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Atomically moves the staged file into the cache. A concurrent download
+    /// that already produced `target` counts as success.
+    fn persist(self, target: &Path) -> anyhow::Result<()> {
+        match fs::rename(&self.path, target) {
+            Ok(()) => Ok(()),
+            Err(_) if target.is_file() => Ok(()),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "atomically moving {} into {}",
+                    self.path.display(),
+                    target.display()
+                )
+            }),
         }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // After a successful persist the path no longer exists.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stream_to_staged_file(
+    mut response: reqwest::blocking::Response,
+    parent: &Path,
+    file_name: &str,
+    kind: StoreFileKind,
+) -> anyhow::Result<StagedFile> {
+    if let Some(content_length) = response.content_length() {
+        ensure_within_limit(content_length, kind)?;
+    }
+    let (staged, output) = StagedFile::create(parent, file_name)?;
+    copy_bounded(&mut response, output, kind)
+        .with_context(|| format!("downloading {}", kind.label))?;
+    Ok(staged)
+}
+
+fn copy_bounded(
+    reader: &mut impl Read,
+    mut output: File,
+    kind: StoreFileKind,
+) -> anyhow::Result<u64> {
+    let mut copied = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .with_context(|| format!("reading {} data", kind.label))?;
+        if read == 0 {
+            break;
+        }
+        copied += read as u64;
+        ensure_within_limit(copied, kind)?;
         output
-            .sync_all()
-            .context("flushing temporary native PE image")?;
-        Ok(())
-    })();
-    drop(output);
-    if let Err(error) = download {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
+            .write_all(&buffer[..read])
+            .with_context(|| format!("writing temporary {}", kind.label))?;
     }
-    if let Err(error) = fs::rename(&temporary, &target) {
-        if target.is_file() {
-            let _ = fs::remove_file(&temporary);
-            return Ok(());
-        }
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!(
-                "atomically moving native PE image {} into {}",
-                temporary.display(),
-                target.display()
-            )
-        });
-    }
+    output
+        .sync_all()
+        .with_context(|| format!("flushing temporary {}", kind.label))?;
+    Ok(copied)
+}
+
+fn ensure_within_limit(bytes: u64, kind: StoreFileKind) -> anyhow::Result<()> {
+    ensure!(
+        bytes <= kind.max_bytes,
+        "{} download exceeds the {} MiB limit",
+        kind.label,
+        kind.max_bytes / (1024 * 1024)
+    );
     Ok(())
 }
 
+/// Extracts the single file stored in a symbol-store CAB (for example `ntdll.pd_`).
+fn extract_cab(
+    cabinet_path: &Path,
+    parent: &Path,
+    file_name: &str,
+    kind: StoreFileKind,
+) -> anyhow::Result<StagedFile> {
+    let input = File::open(cabinet_path)
+        .with_context(|| format!("opening CAB-compressed {}", kind.label))?;
+    let mut cabinet = cab::Cabinet::new(BufReader::new(input))
+        .with_context(|| format!("parsing CAB-compressed {}", kind.label))?;
+    let (entry_name, entry_size) = cabinet
+        .folder_entries()
+        .flat_map(|folder| folder.file_entries())
+        .map(|file| (file.name().to_owned(), u64::from(file.uncompressed_size())))
+        .next()
+        .with_context(|| format!("CAB-compressed {} contains no files", kind.label))?;
+    ensure_within_limit(entry_size, kind)?;
+    let mut reader = cabinet
+        .read_file(&entry_name)
+        .with_context(|| format!("decompressing CAB-compressed {}", kind.label))?;
+    let (staged, output) = StagedFile::create(parent, file_name)?;
+    let extracted = copy_bounded(&mut reader, output, kind)?;
+    ensure!(
+        extracted == entry_size,
+        "CAB-compressed {} produced {extracted} bytes, expected {entry_size}",
+        kind.label
+    );
+    Ok(staged)
+}
+
+/// Symbol stores keep a CAB-compressed copy under the same name with the last
+/// character replaced by `_` (`ntdll.pdb` becomes `ntdll.pd_`).
+fn compressed_store_path(store_path: &str) -> Option<String> {
+    let file_name = store_path.rsplit('\\').next()?;
+    let (_, extension) = file_name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    let mut compressed = store_path.to_owned();
+    compressed.pop();
+    compressed.push('_');
+    Some(compressed)
+}
+
 fn image_download_url(identity: &PeImageIdentity) -> anyhow::Result<Url> {
-    let url = Url::parse(&format!(
-        "{}/{}",
-        MICROSOFT_SYMBOL_SERVER,
-        identity.image_store_path.replace('\\', "/")
-    ))
-    .context("building Microsoft Symbol Server image URL")?;
+    symbol_store_url(&identity.image_store_path)
+}
+
+fn symbol_store_url(store_path: &str) -> anyhow::Result<Url> {
+    let mut url =
+        Url::parse(MICROSOFT_SYMBOL_SERVER).context("parsing Microsoft Symbol Server URL")?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("Microsoft Symbol Server URL cannot have a path"))?
+        .pop_if_empty()
+        .extend(store_path.split('\\'));
     ensure_microsoft_symbol_url(&url)?;
     Ok(url)
 }
 
-fn get_microsoft_response(mut url: Url) -> anyhow::Result<reqwest::blocking::Response> {
-    let client = Client::builder()
-        .connect_timeout(IMAGE_CONNECT_TIMEOUT)
-        .timeout(IMAGE_DOWNLOAD_TIMEOUT)
+fn symbol_server_client() -> anyhow::Result<Client> {
+    Client::builder()
+        .connect_timeout(SYMBOL_SERVER_CONNECT_TIMEOUT)
+        .timeout(SYMBOL_SERVER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .context("creating native image download client")?;
+        .context("creating symbol server download client")
+}
+
+/// Fetches `url`, following allowlisted redirects. Returns `None` for HTTP 404.
+fn get_microsoft_response(
+    client: &Client,
+    mut url: Url,
+    kind: StoreFileKind,
+) -> anyhow::Result<Option<reqwest::blocking::Response>> {
     for _ in 0..=MAX_REDIRECTS {
         ensure_microsoft_symbol_url(&url)?;
         let response = client
             .get(url.clone())
             .send()
-            .with_context(|| format!("downloading native PE image from {url}"))?;
-        if response.status().is_success() {
-            return Ok(response);
+            .with_context(|| format!("downloading {} from {url}", kind.label))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Some(response));
         }
-        if response.status().is_redirection() {
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status.is_redirection() {
             let location = response
                 .headers()
                 .get(LOCATION)
@@ -435,11 +579,14 @@ fn get_microsoft_response(mut url: Url) -> anyhow::Result<reqwest::blocking::Res
             continue;
         }
         bail!(
-            "Microsoft Symbol Server returned HTTP {} for native PE image",
-            response.status()
+            "Microsoft Symbol Server returned HTTP {status} for {}",
+            kind.label
         );
     }
-    bail!("Microsoft Symbol Server exceeded {MAX_REDIRECTS} native PE image redirects")
+    bail!(
+        "Microsoft Symbol Server exceeded {MAX_REDIRECTS} {} redirects",
+        kind.label
+    )
 }
 
 fn ensure_microsoft_symbol_url(url: &Url) -> anyhow::Result<()> {
@@ -468,36 +615,6 @@ fn is_safe_file_name(name: &str) -> bool {
         && Path::new(name)
             .file_name()
             .is_some_and(|file_name| file_name == name)
-}
-
-fn run_async<T: Send + 'static>(
-    future: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
-) -> anyhow::Result<T> {
-    fn block_on_new_runtime<T>(
-        future: impl std::future::Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("creating native symbol download runtime")?
-            .block_on(future)
-    }
-
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(future))
-        }
-        // `block_in_place` panics on a current-thread runtime, and blocking on a
-        // nested runtime from inside one is not allowed either, so run the
-        // download on a dedicated OS thread with its own runtime.
-        Ok(_) => std::thread::Builder::new()
-            .name("windbg-symbol-pdb-download".to_string())
-            .spawn(move || block_on_new_runtime(future))
-            .context("starting native symbol download thread")?
-            .join()
-            .map_err(|_| anyhow::anyhow!("native symbol download thread panicked"))?,
-        Err(_) => block_on_new_runtime(future),
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -682,13 +799,103 @@ mod tests {
     }
 
     #[test]
-    fn run_async_does_not_panic_inside_current_thread_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let value = runtime.block_on(async { run_async(async { Ok(42u32) }) });
-        assert_eq!(value.unwrap(), 42);
+    fn compressed_store_path_replaces_last_extension_character() {
+        assert_eq!(
+            compressed_store_path("ntdll.pdb\\ABC1\\ntdll.pdb").as_deref(),
+            Some("ntdll.pdb\\ABC1\\ntdll.pd_")
+        );
+        assert_eq!(compressed_store_path("name.\\ABC1\\name."), None);
+        assert_eq!(compressed_store_path("name\\ABC1\\name"), None);
+    }
+
+    #[test]
+    fn symbol_store_url_percent_encodes_file_names() {
+        assert_eq!(
+            symbol_store_url("a#b?.pdb\\ABC1\\a#b?.pd_")
+                .unwrap()
+                .as_str(),
+            "https://msdl.microsoft.com/download/symbols/a%23b%3F.pdb/ABC1/a%23b%3F.pd_"
+        );
+    }
+
+    #[test]
+    fn extract_cab_returns_the_compressed_pdb() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let payload = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0".repeat(1000);
+        let cabinet = write_test_cab(&directory, "ntdll.pdb", &payload);
+
+        let staged = extract_cab(&cabinet, &directory, "ntdll.pdb", PDB_FILE).unwrap();
+        let target = directory.join("ntdll.pdb");
+        assert_eq!(fs::read(staged.path()).unwrap(), payload);
+        staged.persist(&target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_eq!(staged_download_count(&directory), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn extract_cab_rejects_entries_over_the_size_limit_without_leaving_files() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let cabinet = write_test_cab(&directory, "ntdll.pdb", &[0u8; 2048]);
+        let small = StoreFileKind {
+            max_bytes: 1024,
+            ..PDB_FILE
+        };
+
+        let error = extract_cab(&cabinet, &directory, "ntdll.pdb", small).unwrap_err();
+
+        assert!(error.to_string().contains("exceeds"), "{error:#}");
+        assert_eq!(staged_download_count(&directory), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn staged_file_is_removed_when_streamed_data_exceeds_the_limit() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let small = StoreFileKind {
+            max_bytes: 1024,
+            ..IMAGE_FILE
+        };
+
+        let (staged, output) = StagedFile::create(&directory, "ntdll.dll").unwrap();
+        let error = copy_bounded(&mut &[0u8; 2048][..], output, small).unwrap_err();
+        drop(staged);
+
+        assert!(error.to_string().contains("exceeds"), "{error:#}");
+        assert_eq!(staged_download_count(&directory), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn write_test_cab(directory: &Path, entry_name: &str, payload: &[u8]) -> PathBuf {
+        let path = directory.join("test.pd_");
+        let mut builder = cab::CabinetBuilder::new();
+        builder
+            .add_folder(cab::CompressionType::MsZip)
+            .add_file(entry_name);
+        let mut writer = builder.build(File::create(&path).unwrap()).unwrap();
+        while let Some(mut file) = writer.next_file().unwrap() {
+            file.write_all(payload).unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    fn staged_download_count(directory: &Path) -> usize {
+        fs::read_dir(directory)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".download")
+            })
+            .count()
     }
 
     #[test]
