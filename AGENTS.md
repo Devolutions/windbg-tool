@@ -114,7 +114,7 @@ Runtime replay DLLs come from the WinDbg/TTD distribution, not from the TTD API 
 
 ## Symbols
 
-`windbg-symbols` resolves public PDBs with the Rust-native `symsrv` crate and hands DbgEng only direct local PDB/image directories. `cargo xtask deps` stages `dbghelp.dll` and `srcsrv.dll` into `target/symbol-runtime`, and stages DbgEng runtime DLLs into `target/dbgeng-runtime`. Preserve support for caller-provided binary paths, local symbol paths, and symbol cache directories. Public Microsoft symbols are enough for module and function names in many Windows binaries; private symbols are not expected for normal tests.
+`windbg-symbols` resolves public PDBs and PE images with its own Rust-native Microsoft Symbol Server client (reqwest over rustls, HTTPS-only with an allowlisted redirect chain, bounded atomic cache writes, and `.pd_` CAB fallback) and hands DbgEng only direct local PDB/image directories. `cargo xtask deps` stages `dbghelp.dll` and `srcsrv.dll` into `target/symbol-runtime`, and stages DbgEng runtime DLLs into `target/dbgeng-runtime`. Preserve support for caller-provided binary paths, local symbol paths, and symbol cache directories. Public Microsoft symbols are enough for module and function names in many Windows binaries; private symbols are not expected for normal tests.
 
 ## Good Test Trace Target
 

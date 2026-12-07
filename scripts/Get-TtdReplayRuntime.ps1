@@ -23,6 +23,14 @@ New-Item -ItemType Directory -Path $tempDir | Out-Null
 $bundleZip = Join-Path $tempDir "ttd.zip"
 $replayFiles = @("TTDReplay.dll", "TTDReplayCPU.dll")
 
+# Expand-Archive is avoided because Windows PowerShell can load a newer
+# Microsoft.PowerShell.Archive module from pwsh's PSModulePath that calls an
+# ExtractToDirectory overload missing from .NET Framework.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Expand-ZipFile([string] $Path, [string] $DestinationPath) {
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Path, $DestinationPath)
+}
+
 try {
     if ($MsixBundle -eq "") {
         Write-Host "Downloading TTD appinstaller metadata from https://aka.ms/ttd/download"
@@ -37,7 +45,7 @@ try {
     }
 
     $bundleDir = Join-Path $tempDir "bundle"
-    Expand-Archive -DestinationPath $bundleDir $bundleZip -Force
+    Expand-ZipFile -Path $bundleZip -DestinationPath $bundleDir
 
     $msixName = "TTD-$Arch.msix"
     $msixPath = Join-Path $bundleDir $msixName
@@ -56,7 +64,7 @@ try {
     Copy-Item $msixPath $msixZip
 
     $expandedMsix = Join-Path $tempDir "expanded"
-    Expand-Archive -DestinationPath $expandedMsix $msixZip -Force
+    Expand-ZipFile -Path $msixZip -DestinationPath $expandedMsix
 
     foreach ($fileName in $replayFiles) {
         $source = Get-ChildItem -Path $expandedMsix -Filter $fileName -Recurse -File | Select-Object -First 1
